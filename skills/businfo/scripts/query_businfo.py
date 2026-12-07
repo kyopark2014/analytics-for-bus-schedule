@@ -304,6 +304,7 @@ def cmd_sql(args: argparse.Namespace) -> int:
     if not upper.startswith(("SELECT", "WITH", "SHOW", "DESCRIBE", "EXPLAIN")):
         print("ERROR: only SELECT/WITH/SHOW/DESCRIBE/EXPLAIN are allowed", file=sys.stderr)
         return 1
+    ath.ensure_table()
     rows = ath.run_sql(sql)
     ath.emit({"query": "sql", "count": len(rows), "rows": rows}, args.json)
     return 0

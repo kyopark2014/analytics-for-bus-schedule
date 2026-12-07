@@ -39,7 +39,7 @@ S3 원본: `s3://{bucket}/skills/businfo/`
 ## Critical Rules
 
 1. **반드시 스크립트로 조회**하세요. AWS CLI로 ad-hoc SQL을 새로 작성하지 마세요.
-2. 조회 전 스크립트가 Glue 파티션을 자동 등록합니다. 별도 `MSCK REPAIR` 불필요.
+2. 조회 전 스크립트가 Glue 테이블(없으면 생성)과 파티션을 자동 등록합니다. 별도 `MSCK REPAIR` / DDL 불필요.
 3. 시각은 사용자에게 **KST**로 보여주세요. (원본 timestamp는 Unix epoch 문자열)
 4. 이 데이터는 특정 정류장 기준 수집이라, 하루 종일 연속이 아니라 **해당 지점 근처일 때만** 관측됩니다. 결과가 적으면 그 점을 설명하세요.
 5. `sql` 서브커맨드는 `SELECT`/`WITH`/`SHOW`/`DESCRIBE`/`EXPLAIN`만 허용됩니다.
@@ -154,6 +154,10 @@ print(r.stdout)
 ### `No such file or directory: /tmp/businfo/...`
 
 `aws s3 sync s3://{bucket}/skills/businfo/ /tmp/businfo/`를 먼저 실행하세요.
+
+### `Table businfo not found` / Glue 테이블 없음
+
+스크립트가 `ensure_table()`로 자동 생성합니다. 계속 실패하면 installer의 Glue DB/테이블 생성과 IAM(Glue·Athena) 권한을 확인하세요.
 
 ### `no S3 data for YYYY-MM-DD`
 

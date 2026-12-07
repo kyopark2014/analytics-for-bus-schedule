@@ -18,6 +18,7 @@
         : "");
 
   const SESSION_KEY = "centerTrafficSessionId";
+  const LAST_RESULT_KEY = "centerTrafficLastResult";
   const POLL_INTERVAL_MS = 2000;
   const POLL_MAX_MS = 5 * 60 * 1000;
 
@@ -61,6 +62,39 @@
     }
     result.classList.remove("markdown");
     result.textContent = text;
+  }
+
+  function saveLastResult(payload) {
+    try {
+      localStorage.setItem(
+        LAST_RESULT_KEY,
+        JSON.stringify({
+          prompt: String((payload && payload.prompt) || ""),
+          resultText: String((payload && payload.resultText) || ""),
+          savedAt: Date.now(),
+        })
+      );
+    } catch (_) {}
+  }
+
+  function loadLastResult() {
+    try {
+      var raw = localStorage.getItem(LAST_RESULT_KEY);
+      if (!raw) return null;
+      var data = JSON.parse(raw);
+      if (!data || !data.resultText) return null;
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function restoreLastResult() {
+    var data = loadLastResult();
+    if (!data) return false;
+    if (data.prompt) input.value = data.prompt;
+    setResult("idle", data.resultText, { markdown: true });
+    return true;
   }
 
   function getSessionId() {
@@ -210,9 +244,9 @@
         } catch (_) {}
       }
 
-      setResult("idle", job.result || "(응답이 비어 있습니다)", {
-        markdown: true,
-      });
+      var resultText = job.result || "(응답이 비어 있습니다)";
+      setResult("idle", resultText, { markdown: true });
+      saveLastResult({ prompt: q, resultText: resultText });
     } catch (err) {
       setResult("error", (err && err.message) || String(err));
     } finally {
@@ -231,4 +265,6 @@
     input.value = target.getAttribute("data-prompt") || "";
     ask(input.value);
   });
+
+  restoreLastResult();
 })();

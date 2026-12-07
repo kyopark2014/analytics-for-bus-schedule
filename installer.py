@@ -41,6 +41,8 @@ table_name = "dynamodb-businfo"
 jobs_table_name = "dynamodb-businfo-jobs"
 glue_database_name = "businfo"
 crawler_name = "translate-parquet-crawler"
+# Glue crawler cron is UTC. Daily 09:00 UTC = 18:00 KST.
+crawler_schedule = "cron(0 9 * * ? *)"
 crawler_role_name = "crawler-role-businfo"
 translation_role_name = "businfo-translation-role"
 firehose_name = "businfo-delivery-stream"
@@ -524,14 +526,20 @@ def harness_name_for_api(name: str) -> str:
 
 
 def get_max_output_tokens(model_id: str = "") -> int:
-    """Return max output tokens per Amazon Bedrock Anthropic Claude model cards."""
-    mid = model_id.lower()
-    if "claude-opus-4-7" in mid or "claude-opus-4-6" in mid:
+    """Return max output tokens matching agentic-work runtime caps."""
+    mid = (model_id or "").lower()
+    if "fable" in mid:
+        return 128000
+    if "claude-sonnet-5" in mid or "claude-5-sonnet" in mid:
+        return 128000
+    if "claude-opus-5" in mid or "claude-5-opus" in mid:
+        return 128000
+    if "claude-opus-4-6" in mid or "claude-opus-4-7" in mid:
         return 128000
     if "claude-opus-4-5" in mid:
         return 64000
     if "claude-opus-4" in mid or "claude-4-opus" in mid:
-        return 128000
+        return 32000
     if "claude-sonnet-4" in mid or "claude-4-sonnet" in mid or "claude-haiku-4" in mid:
         return 64000
     return 8192
@@ -997,39 +1005,149 @@ def create_glue_database():
             raise
 
 
+def create_glue_businfo_table(s3_path: str) -> None:
+    """Create Glue external table for Firehose JSON (idempotent)."""
+    table = "businfo"
+    location = f"{s3_path.rstrip('/')}/businfo/"
+    logger.info(f"Creating Glue table: {glue_database_name}.{table} -> {location}")
+
+    try:
+        glue_client.get_table(DatabaseName=glue_database_name, Name=table)
+        logger.warning(f"Glue table already exists: {glue_database_name}.{table}")
+        return
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "EntityNotFoundException":
+            logger.error(f"Failed to get Glue table: {e}")
+            raise
+
+    table_input = {
+        "Name": table,
+        "Description": "Bus arrival / remaining-seat events (Firehose JSON)",
+        "TableType": "EXTERNAL_TABLE",
+        "Parameters": {
+            "EXTERNAL": "TRUE",
+            "classification": "json",
+        },
+        "StorageDescriptor": {
+            "Columns": [
+                {"Name": "timestamp", "Type": "string"},
+                {"Name": "routeid", "Type": "string"},
+                {"Name": "remainseatcnt", "Type": "string"},
+                {"Name": "plateno", "Type": "string"},
+                {"Name": "predicttime", "Type": "string"},
+            ],
+            "Location": location,
+            "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+            "OutputFormat": (
+                "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat"
+            ),
+            "SerdeInfo": {
+                "SerializationLibrary": "org.openx.data.jsonserde.JsonSerDe",
+                "Parameters": {
+                    "case.insensitive": "true",
+                    "dots.in.keys": "false",
+                    "ignore.malformed.json": "true",
+                },
+            },
+            "StoredAsSubDirectories": False,
+        },
+        "PartitionKeys": [
+            {"Name": "partition_0", "Type": "string"},
+            {"Name": "partition_1", "Type": "string"},
+            {"Name": "partition_2", "Type": "string"},
+            {"Name": "partition_3", "Type": "string"},
+        ],
+    }
+
+    try:
+        glue_client.create_table(
+            DatabaseName=glue_database_name,
+            TableInput=table_input,
+        )
+        logger.info(f"✓ Glue table created: {glue_database_name}.{table}")
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "AlreadyExistsException":
+            logger.warning(f"Glue table already exists: {glue_database_name}.{table}")
+        else:
+            logger.error(f"Failed to create Glue table: {e}")
+            raise
+
+
+def start_glue_crawler() -> None:
+    """Start Glue crawler once (best-effort; table is created explicitly)."""
+    logger.info(f"Starting Glue crawler: {crawler_name}")
+    try:
+        glue_client.start_crawler(Name=crawler_name)
+        logger.info(f"✓ Glue crawler started: {crawler_name}")
+    except ClientError as e:
+        code = e.response["Error"]["Code"]
+        if code == "CrawlerRunningException":
+            logger.warning(f"Glue crawler already running: {crawler_name}")
+        else:
+            logger.warning(f"Failed to start Glue crawler (non-fatal): {e}")
+
+
+def enable_glue_crawler_schedule() -> None:
+    """Enable the daily Glue crawler schedule (best-effort)."""
+    logger.info(
+        f"Enabling Glue crawler schedule: {crawler_name} ({crawler_schedule})"
+    )
+    try:
+        glue_client.start_crawler_schedule(CrawlerName=crawler_name)
+        logger.info(f"✓ Glue crawler schedule enabled: {crawler_name}")
+    except ClientError as e:
+        code = e.response["Error"]["Code"]
+        if code == "SchedulerTransitioningException":
+            logger.warning(
+                f"Glue crawler schedule already transitioning: {crawler_name}"
+            )
+        else:
+            logger.warning(
+                f"Failed to enable Glue crawler schedule (non-fatal): {e}"
+            )
+
+
 def create_glue_crawler(
     crawler_role_arn: str, s3_path: str, target_bucket: Optional[str] = None
 ):
+    """Create Glue crawler with a daily partition-discovery schedule."""
     target_bucket = target_bucket or bucket_name
-    """Create Glue crawler."""
     logger.info(f"Creating Glue crawler: {crawler_name}")
+    logger.info(f"  Schedule: {crawler_schedule} (09:00 UTC / 18:00 KST daily)")
 
     ensure_s3_prefix("businfo", target_bucket=target_bucket)
 
+    crawler_kwargs = {
+        "Name": crawler_name,
+        "Role": crawler_role_arn,
+        "DatabaseName": glue_database_name,
+        "Targets": {"S3Targets": [{"Path": f"{s3_path}/businfo"}]},
+        "SchemaChangePolicy": {
+            "UpdateBehavior": "LOG",
+            "DeleteBehavior": "LOG",
+        },
+        "Schedule": crawler_schedule,
+    }
+
     try:
-        glue_client.create_crawler(
-            Name=crawler_name,
-            Role=crawler_role_arn,
-            DatabaseName=glue_database_name,
-            Targets={"S3Targets": [{"Path": f"{s3_path}/businfo"}]},
-            SchemaChangePolicy={"DeleteBehavior": "DELETE_FROM_DATABASE"},
-        )
+        glue_client.create_crawler(**crawler_kwargs)
         logger.info(f"✓ Glue crawler created: {crawler_name}")
 
     except ClientError as e:
         if e.response["Error"]["Code"] == "AlreadyExistsException":
             logger.warning(f"Glue crawler already exists: {crawler_name}")
-            glue_client.update_crawler(
-                Name=crawler_name,
-                Role=crawler_role_arn,
-                DatabaseName=glue_database_name,
-                Targets={"S3Targets": [{"Path": f"{s3_path}/businfo"}]},
-                SchemaChangePolicy={"DeleteBehavior": "DELETE_FROM_DATABASE"},
-            )
+            update_kwargs = {
+                key: value
+                for key, value in crawler_kwargs.items()
+                if key != "Name"
+            }
+            glue_client.update_crawler(Name=crawler_name, **update_kwargs)
             logger.info(f"✓ Glue crawler updated: {crawler_name}")
         else:
             logger.error(f"Failed to create Glue crawler: {e}")
             raise
+
+    enable_glue_crawler_schedule()
 
 
 def create_translation_role(bucket_arn: str, lambda_firehose_arn: str) -> str:
@@ -1287,8 +1405,11 @@ def create_harness_execution_role(s3_bucket: str) -> str:
                 "Action": [
                     "glue:GetDatabase",
                     "glue:GetDatabases",
+                    "glue:CreateDatabase",
                     "glue:GetTable",
                     "glue:GetTables",
+                    "glue:CreateTable",
+                    "glue:UpdateTable",
                     "glue:GetPartition",
                     "glue:GetPartitions",
                     "glue:BatchGetPartition",
@@ -2770,11 +2891,13 @@ def main():
 
             crawler_role_arn = create_crawler_role(s3_info["bucket_arn"])
             create_glue_database()
+            create_glue_businfo_table(s3_info["s3_path"])
             create_glue_crawler(
                 crawler_role_arn,
                 s3_info["s3_path"],
                 target_bucket=s3_info["bucket_name"],
             )
+            start_glue_crawler()
 
             translation_role_arn = create_translation_role(
                 s3_info["bucket_arn"], lambda_firehose_arn

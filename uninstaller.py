@@ -63,6 +63,7 @@ agentcore_control_client = boto3.client(
     "bedrock-agentcore-control",
     region_name=region,
 )
+cloudfront_client = boto3.client("cloudfront", region_name="us-east-1")
 
 
 def setup_logging(log_level=logging.INFO):
@@ -369,6 +370,16 @@ def delete_glue_crawler() -> bool:
 
     try:
         try:
+            glue_client.stop_crawler_schedule(CrawlerName=crawler_name)
+            logger.debug("Stopped Glue crawler schedule before deletion")
+        except ClientError as e:
+            if e.response["Error"]["Code"] not in (
+                "EntityNotFoundException",
+                "SchedulerTransitioningException",
+            ):
+                logger.debug(f"Could not stop crawler schedule: {e}")
+
+        try:
             glue_client.stop_crawler(Name=crawler_name)
             logger.debug("Stopped Glue crawler before deletion")
             time.sleep(5)
@@ -623,6 +634,183 @@ def delete_iam_roles() -> int:
     return deleted_count
 
 
+def _cloudfront_comment() -> str:
+    return f"CloudFront-S3-for-{project_name}"
+
+
+def _oai_comment() -> str:
+    return f"OAI for {project_name} web"
+
+
+def _matches_cloudfront(dist: Dict, config: Dict) -> bool:
+    dist_id = (config.get("cloudfrontId") or "").strip()
+    if dist_id and dist.get("Id") == dist_id:
+        return True
+    return _cloudfront_comment() in (dist.get("Comment") or "")
+
+
+def _list_matching_distributions(config: Dict) -> List[Dict]:
+    matched: List[Dict] = []
+    marker = None
+    while True:
+        kwargs: Dict = {}
+        if marker:
+            kwargs["Marker"] = marker
+        resp = cloudfront_client.list_distributions(**kwargs)
+        dist_list = resp.get("DistributionList") or {}
+        for dist in dist_list.get("Items") or []:
+            if _matches_cloudfront(dist, config):
+                matched.append(dist)
+        if not dist_list.get("IsTruncated"):
+            break
+        marker = dist_list.get("NextMarker")
+    return matched
+
+
+def disable_cloudfront_distributions(config: Dict) -> bool:
+    """Disable CloudFront distributions so they can be deleted."""
+    logger.info("Disabling CloudFront distributions")
+    found = False
+    try:
+        for dist in _list_matching_distributions(config):
+            found = True
+            dist_id = dist["Id"]
+            if not dist.get("Enabled", True):
+                logger.info(f"  Distribution already disabled: {dist_id}")
+                continue
+            logger.info(f"  Disabling distribution: {dist_id}")
+            cfg_resp = cloudfront_client.get_distribution_config(Id=dist_id)
+            cfg = cfg_resp["DistributionConfig"]
+            cfg["Enabled"] = False
+            cloudfront_client.update_distribution(
+                Id=dist_id,
+                DistributionConfig=cfg,
+                IfMatch=cfg_resp["ETag"],
+            )
+        if found:
+            logger.info(
+                "✓ CloudFront disable requested "
+                "(deployment may take several minutes)"
+            )
+        else:
+            logger.warning("No matching CloudFront distribution found")
+        return found
+    except ClientError as e:
+        logger.error(f"Error disabling CloudFront: {e}")
+        return found
+
+
+def wait_for_cloudfront_disabled(
+    config: Dict, max_wait: int = 900, poll_interval: int = 20
+) -> bool:
+    """Wait until matching distributions are disabled and status is Deployed."""
+    logger.info("  Waiting for CloudFront distributions to finish disabling...")
+    waited = 0
+    while True:
+        pending = []
+        for dist in _list_matching_distributions(config):
+            enabled = bool(dist.get("Enabled", True))
+            status = dist.get("Status") or ""
+            if enabled or status != "Deployed":
+                pending.append(
+                    f"{dist['Id']}(enabled={enabled}, status={status})"
+                )
+        if not pending:
+            logger.info("  ✓ CloudFront distributions are disabled and deployed")
+            return True
+        if waited >= max_wait:
+            logger.warning(
+                "  Timed out waiting for CloudFront to disable; "
+                "delete step may be skipped"
+            )
+            return False
+        logger.info(f"  Still pending: {pending} ({waited}s/{max_wait}s)")
+        time.sleep(poll_interval)
+        waited += poll_interval
+
+
+def delete_cloudfront_distributions(config: Dict) -> bool:
+    """Delete disabled CloudFront distributions for this project."""
+    logger.info("Deleting CloudFront distributions")
+    deleted = False
+    try:
+        for dist in _list_matching_distributions(config):
+            dist_id = dist["Id"]
+            if dist.get("Enabled", True) or (dist.get("Status") or "") != "Deployed":
+                logger.info(
+                    f"  Skipping distribution not ready to delete: {dist_id}"
+                )
+                continue
+            try:
+                cfg_resp = cloudfront_client.get_distribution_config(Id=dist_id)
+                cloudfront_client.delete_distribution(
+                    Id=dist_id,
+                    IfMatch=cfg_resp["ETag"],
+                )
+                logger.info(f"  ✓ Deleted distribution: {dist_id}")
+                deleted = True
+            except ClientError as e:
+                code = e.response["Error"]["Code"]
+                if code in {"DistributionNotDisabled", "NoSuchDistribution"}:
+                    logger.info(f"  Skip {dist_id}: {code}")
+                else:
+                    logger.warning(f"  Could not delete distribution {dist_id}: {e}")
+        if deleted:
+            logger.info("✓ CloudFront distributions processed")
+        return deleted
+    except ClientError as e:
+        logger.error(f"Error deleting CloudFront: {e}")
+        return False
+
+
+def delete_cloudfront_oai() -> bool:
+    """Delete the Origin Access Identity used by the businfo web distribution."""
+    logger.info("Deleting CloudFront Origin Access Identities")
+    comment = _oai_comment()
+    deleted = False
+    try:
+        marker = None
+        while True:
+            kwargs: Dict = {"MaxItems": "100"}
+            if marker:
+                kwargs["Marker"] = marker
+            oai_list = cloudfront_client.list_cloud_front_origin_access_identities(
+                **kwargs
+            )
+            listing = oai_list.get("CloudFrontOriginAccessIdentityList") or {}
+            for oai in listing.get("Items") or []:
+                if comment not in (oai.get("Comment") or ""):
+                    continue
+                oai_id = oai["Id"]
+                try:
+                    cfg = (
+                        cloudfront_client.get_cloud_front_origin_access_identity_config(
+                            Id=oai_id
+                        )
+                    )
+                    cloudfront_client.delete_cloud_front_origin_access_identity(
+                        Id=oai_id,
+                        IfMatch=cfg["ETag"],
+                    )
+                    logger.info(f"  ✓ Deleted OAI: {oai_id}")
+                    deleted = True
+                except ClientError as e:
+                    code = e.response["Error"]["Code"]
+                    if code == "NoSuchCloudFrontOriginAccessIdentity":
+                        logger.info(f"  OAI already deleted: {oai_id}")
+                    elif code == "CloudFrontOriginAccessIdentityInUse":
+                        logger.warning(f"  OAI still in use: {oai_id}")
+                    else:
+                        logger.warning(f"  Could not delete OAI {oai_id}: {e}")
+            if not listing.get("IsTruncated"):
+                break
+            marker = listing.get("NextMarker")
+        return deleted
+    except ClientError as e:
+        logger.warning(f"  Error deleting OAI: {e}")
+        return deleted
+
+
 def empty_s3_bucket(target_bucket: str):
     """Delete all objects and versions from an S3 bucket."""
     try:
@@ -703,7 +891,7 @@ def main():
     global region, sts_client, account_id, bucket_name
     global s3_client, iam_client, kinesis_client, dynamodb_client
     global lambda_client, events_client, glue_client, firehose_client
-    global apigatewayv2_client, agentcore_control_client
+    global apigatewayv2_client, agentcore_control_client, cloudfront_client
 
     parser = argparse.ArgumentParser(
         description="AWS Infrastructure Uninstaller for Bus Schedule Analytics"
@@ -749,6 +937,7 @@ def main():
         "bedrock-agentcore-control",
         region_name=region,
     )
+    cloudfront_client = boto3.client("cloudfront", region_name="us-east-1")
 
     config = load_config()
     bucket_name = config.get("bucketName") or resolve_bucket_name(account_id, region)
@@ -797,6 +986,9 @@ def main():
                 if delete_iam_role(role_name):
                     deletion_summary["iamRoles"] += 1
         else:
+            deletion_summary["cloudfrontDisabled"] = disable_cloudfront_distributions(
+                config
+            )
             deletion_summary["firehose"] = delete_firehose_delivery_stream()
             deletion_summary["glueCrawler"] = delete_glue_crawler()
             deletion_summary["glueDatabase"] = delete_glue_database()
@@ -812,6 +1004,11 @@ def main():
             deletion_summary["kinesisStream"] = delete_kinesis_stream()
             deletion_summary["iamRoles"] = delete_iam_roles()
             deletion_summary["s3Bucket"] = delete_s3_bucket()
+            cloudfront_ready = wait_for_cloudfront_disabled(config)
+            deletion_summary["cloudfront"] = (
+                delete_cloudfront_distributions(config) if cloudfront_ready else False
+            )
+            deletion_summary["cloudfrontOai"] = delete_cloudfront_oai()
 
         elapsed_time = time.time() - start_time
         logger.info("")

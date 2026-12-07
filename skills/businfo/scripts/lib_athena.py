@@ -170,8 +170,103 @@ def list_hours_in_s3(day: date) -> list[str]:
     return sorted(hours)
 
 
+def businfo_table_input(location: Optional[str] = None) -> dict[str, Any]:
+    """Glue TableInput for Firehose JSON under businfo/YYYY/MM/DD/HH/."""
+    return {
+        "Name": DEFAULT_TABLE,
+        "Description": "Bus arrival / remaining-seat events (Firehose JSON)",
+        "TableType": "EXTERNAL_TABLE",
+        "Parameters": {
+            "EXTERNAL": "TRUE",
+            "classification": "json",
+        },
+        "StorageDescriptor": {
+            "Columns": [
+                {"Name": "timestamp", "Type": "string"},
+                {"Name": "routeid", "Type": "string"},
+                {"Name": "remainseatcnt", "Type": "string"},
+                {"Name": "plateno", "Type": "string"},
+                {"Name": "predicttime", "Type": "string"},
+            ],
+            "Location": (location or default_data_prefix()).rstrip("/") + "/",
+            "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+            "OutputFormat": (
+                "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat"
+            ),
+            "SerdeInfo": {
+                "SerializationLibrary": "org.openx.data.jsonserde.JsonSerDe",
+                "Parameters": {
+                    "case.insensitive": "true",
+                    "dots.in.keys": "false",
+                    "ignore.malformed.json": "true",
+                },
+            },
+            "StoredAsSubDirectories": False,
+        },
+        "PartitionKeys": [
+            {"Name": "partition_0", "Type": "string"},
+            {"Name": "partition_1", "Type": "string"},
+            {"Name": "partition_2", "Type": "string"},
+            {"Name": "partition_3", "Type": "string"},
+        ],
+    }
+
+
+def ensure_database() -> None:
+    """Create Glue database if missing."""
+    try:
+        glue().get_database(Name=DEFAULT_DATABASE)
+        return
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code != "EntityNotFoundException":
+            raise
+    try:
+        glue().create_database(
+            DatabaseInput={
+                "Name": DEFAULT_DATABASE,
+                "Description": "Businfo Athena / Glue catalog",
+            }
+        )
+        logger.info("created Glue database %s", DEFAULT_DATABASE)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code not in ("AlreadyExistsException", "EntityAlreadyExistsException"):
+            raise
+
+
+def ensure_table() -> None:
+    """Create Glue external table if missing (does not alter an existing table)."""
+    ensure_database()
+    try:
+        glue().get_table(DatabaseName=DEFAULT_DATABASE, Name=DEFAULT_TABLE)
+        return
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code != "EntityNotFoundException":
+            raise
+
+    table_input = businfo_table_input()
+    try:
+        glue().create_table(
+            DatabaseName=DEFAULT_DATABASE,
+            TableInput=table_input,
+        )
+        logger.info(
+            "created Glue table %s.%s at %s",
+            DEFAULT_DATABASE,
+            DEFAULT_TABLE,
+            table_input["StorageDescriptor"]["Location"],
+        )
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code not in ("AlreadyExistsException", "EntityAlreadyExistsException"):
+            raise
+
+
 def ensure_partitions(day: date, hours: Optional[Iterable[str]] = None) -> list[str]:
     """Create missing Glue partitions for the given day/hours. Returns ensured hours."""
+    ensure_table()
     if hours is None:
         hours = list_hours_in_s3(day)
     hours = list(hours)
