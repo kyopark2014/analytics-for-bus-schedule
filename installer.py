@@ -41,16 +41,21 @@ table_name = "dynamodb-businfo"
 jobs_table_name = "dynamodb-businfo-jobs"
 glue_database_name = "businfo"
 crawler_name = "translate-parquet-crawler"
-# Glue crawler cron is UTC. Daily 09:00 UTC = 18:00 KST.
-crawler_schedule = "cron(0 9 * * ? *)"
+# Glue crawler cron is UTC — every hour at minute 5.
+crawler_schedule = "cron(5 * * * ? *)"
 crawler_role_name = "crawler-role-businfo"
 translation_role_name = "businfo-translation-role"
 firehose_name = "businfo-delivery-stream"
 event_rule_name = "rule-businfo"
+# Parquet snapshot refresh (MSCK + CTAS) — every hour at minute 15 UTC.
+parquet_event_rule_name = "rule-businfo-parquet-refresh"
+parquet_event_schedule = "cron(15 * * * ? *)"
+athena_workgroup_name = "businfo-refresh"
 
 lambda_kinesis_name = "lambda-kinesis-businfo"
 lambda_firehose_name = "lambda-firehose-businfo"
 lambda_businfo_name = "lambda-businfo"
+lambda_parquet_name = "lambda-businfo-parquet"
 lambda_harness_name = "lambda-harness-businfo"
 api_harness_name = "api-harness-businfo"
 code_interpreter_name = "businfo_code"
@@ -58,6 +63,7 @@ code_interpreter_name = "businfo_code"
 lambda_kinesis_role_name = "lambda-kinesis-businfo-role"
 lambda_firehose_role_name = "lambda-firehose-businfo-role"
 lambda_businfo_role_name = "lambda-businfo-role"
+lambda_parquet_role_name = "lambda-businfo-parquet-role"
 lambda_harness_role_name = "lambda-harness-businfo-role"
 lambda_runtime = "nodejs20.x"
 lambda_python_runtime = "python3.12"
@@ -1088,7 +1094,7 @@ def start_glue_crawler() -> None:
 
 
 def enable_glue_crawler_schedule() -> None:
-    """Enable the daily Glue crawler schedule (best-effort)."""
+    """Enable the hourly Glue crawler schedule (best-effort)."""
     logger.info(
         f"Enabling Glue crawler schedule: {crawler_name} ({crawler_schedule})"
     )
@@ -1110,10 +1116,10 @@ def enable_glue_crawler_schedule() -> None:
 def create_glue_crawler(
     crawler_role_arn: str, s3_path: str, target_bucket: Optional[str] = None
 ):
-    """Create Glue crawler with a daily partition-discovery schedule."""
+    """Create Glue crawler with an hourly partition-discovery schedule."""
     target_bucket = target_bucket or bucket_name
     logger.info(f"Creating Glue crawler: {crawler_name}")
-    logger.info(f"  Schedule: {crawler_schedule} (09:00 UTC / 18:00 KST daily)")
+    logger.info(f"  Schedule: {crawler_schedule} (hourly at :05 UTC)")
 
     ensure_s3_prefix("businfo", target_bucket=target_bucket)
 
@@ -1148,6 +1154,193 @@ def create_glue_crawler(
             raise
 
     enable_glue_crawler_schedule()
+
+
+def ensure_athena_workgroup() -> str:
+    """Create Athena workgroup used by the hourly parquet refresh Lambda."""
+    logger.info(f"Ensuring Athena workgroup: {athena_workgroup_name}")
+    results_bucket = f"aws-athena-query-results-{account_id}-{region}"
+    output = f"s3://{results_bucket}/{athena_workgroup_name}/"
+    athena = boto3.client("athena", region_name=region)
+    config = {
+        "ResultConfiguration": {"OutputLocation": output},
+        # Must be false: CTAS uses external_location for businfo_parquet.
+        "EnforceWorkGroupConfiguration": False,
+        "PublishCloudWatchMetricsEnabled": True,
+    }
+    try:
+        athena.get_work_group(WorkGroup=athena_workgroup_name)
+        athena.update_work_group(
+            WorkGroup=athena_workgroup_name,
+            ConfigurationUpdates={
+                "ResultConfigurationUpdates": {"OutputLocation": output},
+                "EnforceWorkGroupConfiguration": False,
+                "PublishCloudWatchMetricsEnabled": True,
+            },
+            State="ENABLED",
+        )
+        logger.info(f"✓ Athena workgroup updated: {athena_workgroup_name}")
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "InvalidRequestException":
+            # get_work_group raises InvalidRequestException when missing
+            raise
+        try:
+            athena.create_work_group(
+                Name=athena_workgroup_name,
+                Configuration=config,
+                Description="Hourly businfo_parquet CTAS refresh",
+            )
+            logger.info(f"✓ Athena workgroup created: {athena_workgroup_name}")
+        except ClientError as create_err:
+            if create_err.response["Error"]["Code"] != "InvalidRequestException":
+                raise
+            # Race: created between get and create
+            logger.warning(f"Athena workgroup already exists: {athena_workgroup_name}")
+    return output
+
+
+def create_lambda_businfo_parquet(s3_bucket: str) -> str:
+    """Create Lambda that MSCK-repairs businfo and CTAS-refreshes businfo_parquet."""
+    logger.info(f"Creating Lambda: {lambda_parquet_name}")
+
+    athena_output = ensure_athena_workgroup()
+    bucket_arn = f"arn:aws:s3:::{s3_bucket}"
+    results_bucket = f"aws-athena-query-results-{account_id}-{region}"
+    results_arn = f"arn:aws:s3:::{results_bucket}"
+    workgroup_arn = (
+        f"arn:aws:athena:{region}:{account_id}:workgroup/{athena_workgroup_name}"
+    )
+
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AthenaQuery",
+                "Effect": "Allow",
+                "Action": [
+                    "athena:StartQueryExecution",
+                    "athena:GetQueryExecution",
+                    "athena:GetQueryResults",
+                    "athena:StopQueryExecution",
+                    "athena:GetWorkGroup",
+                    "athena:ListWorkGroups",
+                ],
+                "Resource": ["*", workgroup_arn],
+            },
+            {
+                "Sid": "GlueCatalog",
+                "Effect": "Allow",
+                "Action": [
+                    "glue:GetDatabase",
+                    "glue:GetDatabases",
+                    "glue:GetTable",
+                    "glue:GetTables",
+                    "glue:CreateTable",
+                    "glue:UpdateTable",
+                    "glue:DeleteTable",
+                    "glue:GetPartition",
+                    "glue:GetPartitions",
+                    "glue:BatchCreatePartition",
+                    "glue:CreatePartition",
+                    "glue:UpdatePartition",
+                    "glue:BatchDeletePartition",
+                    "glue:DeletePartition",
+                ],
+                "Resource": "*",
+            },
+            {
+                "Sid": "BusinfoBucket",
+                "Effect": "Allow",
+                "Action": [
+                    "s3:GetBucketLocation",
+                    "s3:ListBucket",
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:DeleteObject",
+                    "s3:AbortMultipartUpload",
+                    "s3:ListMultipartUploadParts",
+                ],
+                "Resource": [bucket_arn, f"{bucket_arn}/*"],
+            },
+            {
+                "Sid": "AthenaResults",
+                "Effect": "Allow",
+                "Action": [
+                    "s3:GetBucketLocation",
+                    "s3:ListBucket",
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:DeleteObject",
+                    "s3:AbortMultipartUpload",
+                    "s3:ListMultipartUploadParts",
+                ],
+                "Resource": [results_arn, f"{results_arn}/*"],
+            },
+        ],
+    }
+
+    role_arn = create_lambda_execution_role(
+        lambda_parquet_role_name,
+        extra_policies=[{"name": "businfo-parquet-refresh", "document": policy}],
+    )
+    source_dir = os.path.join(lambda_base_dir, "lambda-businfo-parquet")
+    return deploy_lambda_function(
+        function_name=lambda_parquet_name,
+        role_arn=role_arn,
+        source_dir=source_dir,
+        description="Hourly MSCK + CTAS refresh for businfo_parquet",
+        handler="lambda_function.handler",
+        runtime=lambda_python_runtime,
+        timeout=300,
+        memory_size=256,
+        environment={
+            "S3_BUCKET": s3_bucket,
+            "ACCOUNT_ID": account_id,
+            "GLUE_DATABASE": glue_database_name,
+            "SOURCE_TABLE": "businfo",
+            "QUERY_TABLE": "businfo_parquet",
+            "ATHENA_OUTPUT": athena_output,
+            "ATHENA_WORKGROUP": athena_workgroup_name,
+            "BEDROCK_REGION": region,
+        },
+    )
+
+
+def create_parquet_eventbridge_rule(function_arn: str) -> str:
+    """Schedule hourly refresh of businfo_parquet."""
+    logger.info(f"Creating EventBridge rule: {parquet_event_rule_name}")
+    rule_arn = f"arn:aws:events:{region}:{account_id}:rule/{parquet_event_rule_name}"
+
+    try:
+        events_client.put_rule(
+            Name=parquet_event_rule_name,
+            ScheduleExpression=parquet_event_schedule,
+            State="ENABLED",
+            Description=(
+                "Hourly MSCK REPAIR businfo + CTAS refresh of businfo_parquet "
+                f"({parquet_event_schedule})"
+            ),
+        )
+        events_client.put_targets(
+            Rule=parquet_event_rule_name,
+            Targets=[{"Id": "Target0", "Arn": function_arn}],
+        )
+        try:
+            lambda_client.add_permission(
+                FunctionName=lambda_parquet_name,
+                StatementId=f"eventbridge-{parquet_event_rule_name}",
+                Action="lambda:InvokeFunction",
+                Principal="events.amazonaws.com",
+                SourceArn=rule_arn,
+            )
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ResourceConflictException":
+                raise
+        logger.info(f"✓ EventBridge rule created: {rule_arn}")
+        return rule_arn
+    except ClientError as e:
+        logger.error(f"Failed to create parquet EventBridge rule: {e}")
+        raise
 
 
 def create_translation_role(bucket_arn: str, lambda_firehose_arn: str) -> str:
@@ -2899,6 +3092,9 @@ def main():
             )
             start_glue_crawler()
 
+            lambda_parquet_arn = create_lambda_businfo_parquet(s3_info["bucket_name"])
+            parquet_rule_arn = create_parquet_eventbridge_rule(lambda_parquet_arn)
+
             translation_role_arn = create_translation_role(
                 s3_info["bucket_arn"], lambda_firehose_arn
             )
@@ -2928,7 +3124,14 @@ def main():
                     "eventRuleArn": rule_arn,
                     "crawlerRoleArn": crawler_role_arn,
                     "crawlerName": crawler_name,
+                    "crawlerSchedule": crawler_schedule,
                     "glueDatabaseName": glue_database_name,
+                    "lambdaParquetName": lambda_parquet_name,
+                    "lambdaParquetArn": lambda_parquet_arn,
+                    "parquetEventRuleName": parquet_event_rule_name,
+                    "parquetEventRuleArn": parquet_rule_arn,
+                    "parquetEventSchedule": parquet_event_schedule,
+                    "athenaWorkgroupName": athena_workgroup_name,
                     "translationRoleArn": translation_role_arn,
                     "firehoseName": firehose_name,
                     "firehoseArn": firehose_arn,

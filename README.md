@@ -64,12 +64,14 @@ flowchart TB
 
   subgraph Analytics["Analytics"]
     S3[("S3<br/>businfo-{accountId}-{region}/businfo/")]
-    GLUE["Glue Crawler<br/>translate-parquet-crawler<br/>daily 18:00 KST"]
-    CAT["Glue Data Catalog<br/>businfo"]
+    GLUE["Glue Crawler<br/>translate-parquet-crawler<br/>hourly :05 UTC"]
+    PQ["lambda-businfo-parquet<br/>hourly :15 UTC<br/>MSCK + businfo_parquet CTAS"]
+    CAT["Glue Data Catalog<br/>businfo / businfo_parquet"]
     ATH["Amazon Athena"]
     FH --> S3
     S3 --> GLUE
     GLUE --> CAT
+    PQ --> CAT
     CAT --> ATH
     S3 --> ATH
   end
@@ -85,7 +87,8 @@ flowchart TB
 | **2. 스트리밍** | `dynamodb-businfo` → `businfo-stream` | DynamoDB 변경 이벤트를 Kinesis Data Stream으로 전달 |
 | **3. 모니터링** | `lambda-kinesis-businfo` | 스트림 데이터를 실시간 확인·추가 처리 (선택) |
 | **4. 변환·적재** | `businfo-delivery-stream` + `lambda-firehose-businfo` | Firehose가 스트림을 읽고 버스 필드만 추출해 S3 `businfo/` prefix에 저장 |
-| **5. 카탈로그** | `translate-parquet-crawler` | Glue Crawler가 S3 `businfo/`를 스캔해 Hive 파티션(`YYYY/MM/DD/HH`)을 Data Catalog에 등록. **매일 1회** (`cron(0 9 * * ? *)` = **09:00 UTC / 18:00 KST**) 자동 실행. installer 직후에도 1회 수동 start |
+| **5. 카탈로그** | `translate-parquet-crawler` | Glue Crawler가 S3 `businfo/`를 스캔해 Hive 파티션(`YYYY/MM/DD/HH`)을 Data Catalog에 등록. **매시간** (`cron(5 * * * ? *)` = 매시 **:05 UTC**) 자동 실행. installer 직후에도 1회 수동 start |
+| **5b. Context 스냅샷** | `rule-businfo-parquet-refresh` → `lambda-businfo-parquet` | **매시간** (`cron(15 * * * ? *)` = 매시 **:15 UTC**) Athena workgroup `businfo-refresh`에서 `MSCK REPAIR businfo` 후 CTAS로 `businfo_parquet` 재생성. Agent Context `ExecuteSql`이 이 테이블을 사용 |
 | **6. 분석** | Amazon Athena | Glue Catalog / S3 데이터를 SQL로 조회·분석 |
 | **배포·삭제** | `installer.py` / `uninstaller.py` | boto3로 위 리소스를 생성·삭제하고 결과를 `config.json`에 기록 |
 
@@ -396,7 +399,8 @@ pip install boto3
 | DynamoDB Table | `dynamodb-businfo` |
 | Lambda | `lambda-businfo`, `lambda-kinesis-businfo`, `lambda-firehose-businfo`, `lambda-harness-businfo` |
 | EventBridge Rule | `rule-businfo` (1분 주기) |
-| Glue Database / Crawler | `businfo` / `translate-parquet-crawler` (매일 18:00 KST 스케줄) |
+| Glue Database / Crawler | `businfo` / `translate-parquet-crawler` (매시간 :05 UTC) |
+| Parquet snapshot refresh | `lambda-businfo-parquet` + `rule-businfo-parquet-refresh` + Athena WG `businfo-refresh` (매시간 :15 UTC → `businfo_parquet`) |
 | Kinesis Data Firehose | `businfo-delivery-stream` |
 | AgentCore Harness | `businfo` (PUBLIC, memory disabled) |
 | DynamoDB (jobs) | `dynamodb-businfo-jobs` (async job status/result, TTL 24h) |

@@ -33,16 +33,19 @@ crawler_role_name = "crawler-role-businfo"
 translation_role_name = "businfo-translation-role"
 firehose_name = "businfo-delivery-stream"
 event_rule_name = "rule-businfo"
+parquet_event_rule_name = "rule-businfo-parquet-refresh"
 
 lambda_kinesis_name = "lambda-kinesis-businfo"
 lambda_firehose_name = "lambda-firehose-businfo"
 lambda_businfo_name = "lambda-businfo"
+lambda_parquet_name = "lambda-businfo-parquet"
 lambda_harness_name = "lambda-harness-businfo"
 api_harness_name = "api-harness-businfo"
 
 lambda_kinesis_role_name = "lambda-kinesis-businfo-role"
 lambda_firehose_role_name = "lambda-firehose-businfo-role"
 lambda_businfo_role_name = "lambda-businfo-role"
+lambda_parquet_role_name = "lambda-businfo-parquet-role"
 lambda_harness_role_name = "lambda-harness-businfo-role"
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -101,18 +104,25 @@ def load_config() -> Dict:
 def apply_config_overrides(config: Dict):
     """Apply resource names from config.json when available."""
     global bucket_name, stream_name, table_name, firehose_name, event_rule_name
+    global parquet_event_rule_name
     global lambda_kinesis_name, lambda_firehose_name, lambda_businfo_name
+    global lambda_parquet_name
     global crawler_name, glue_database_name, crawler_role_name, translation_role_name
     global lambda_kinesis_role_name, lambda_firehose_role_name, lambda_businfo_role_name
+    global lambda_parquet_role_name
 
     bucket_name = config.get("bucketName") or bucket_name
     stream_name = config.get("streamName") or stream_name
     table_name = config.get("tableName") or table_name
     firehose_name = config.get("firehoseName") or firehose_name
     event_rule_name = config.get("eventRuleName") or event_rule_name
+    parquet_event_rule_name = (
+        config.get("parquetEventRuleName") or parquet_event_rule_name
+    )
     lambda_kinesis_name = config.get("lambdaKinesisName") or lambda_kinesis_name
     lambda_firehose_name = config.get("lambdaFirehoseName") or lambda_firehose_name
     lambda_businfo_name = config.get("lambdaBusinfoName") or lambda_businfo_name
+    lambda_parquet_name = config.get("lambdaParquetName") or lambda_parquet_name
     crawler_name = config.get("crawlerName") or crawler_name
     glue_database_name = config.get("glueDatabaseName") or glue_database_name
 
@@ -136,10 +146,16 @@ def update_config_json(deletion_summary: Dict):
         "lambdaFirehoseArn",
         "lambdaBusinfoName",
         "lambdaBusinfoArn",
+        "lambdaParquetName",
+        "lambdaParquetArn",
         "eventRuleName",
         "eventRuleArn",
+        "parquetEventRuleName",
+        "parquetEventRuleArn",
+        "parquetEventSchedule",
         "crawlerRoleArn",
         "crawlerName",
+        "crawlerSchedule",
         "glueDatabaseName",
         "translationRoleArn",
         "firehoseName",
@@ -426,34 +442,33 @@ def delete_glue_database() -> bool:
         raise
 
 
-def delete_eventbridge_rule() -> bool:
-    """Delete EventBridge rule and Lambda invoke permission."""
-    logger.info(f"[4/11] Deleting EventBridge rule: {event_rule_name}")
-
+def _delete_one_eventbridge_rule(
+    rule_name: str, function_name: str, statement_id: str
+) -> bool:
     deleted = False
     try:
         try:
-            events_client.remove_targets(Rule=event_rule_name, Ids=["Target0"])
+            events_client.remove_targets(Rule=rule_name, Ids=["Target0"])
         except ClientError as e:
             if e.response["Error"]["Code"] != "ResourceNotFoundException":
                 logger.debug(f"Could not remove EventBridge targets: {e}")
 
-        events_client.delete_rule(Name=event_rule_name)
-        logger.info(f"✓ EventBridge rule deleted: {event_rule_name}")
+        events_client.delete_rule(Name=rule_name)
+        logger.info(f"✓ EventBridge rule deleted: {rule_name}")
         deleted = True
     except ClientError as e:
         if e.response["Error"]["Code"] == "ResourceNotFoundException":
-            logger.warning(f"EventBridge rule not found: {event_rule_name}")
+            logger.warning(f"EventBridge rule not found: {rule_name}")
         else:
             logger.error(f"Failed to delete EventBridge rule: {e}")
             raise
 
     try:
         lambda_client.remove_permission(
-            FunctionName=lambda_businfo_name,
-            StatementId=f"eventbridge-{event_rule_name}",
+            FunctionName=function_name,
+            StatementId=statement_id,
         )
-        logger.info("✓ Removed EventBridge invoke permission from Lambda")
+        logger.info(f"✓ Removed EventBridge invoke permission from {function_name}")
     except ClientError as e:
         if e.response["Error"]["Code"] != "ResourceNotFoundException":
             logger.debug(f"Could not remove Lambda permission: {e}")
@@ -461,12 +476,33 @@ def delete_eventbridge_rule() -> bool:
     return deleted
 
 
+def delete_eventbridge_rule() -> bool:
+    """Delete EventBridge rules and Lambda invoke permissions."""
+    logger.info(f"[4/11] Deleting EventBridge rules: {event_rule_name}, {parquet_event_rule_name}")
+    deleted_businfo = _delete_one_eventbridge_rule(
+        event_rule_name,
+        lambda_businfo_name,
+        f"eventbridge-{event_rule_name}",
+    )
+    deleted_parquet = _delete_one_eventbridge_rule(
+        parquet_event_rule_name,
+        lambda_parquet_name,
+        f"eventbridge-{parquet_event_rule_name}",
+    )
+    return deleted_businfo or deleted_parquet
+
+
 def delete_lambda_event_source_mappings() -> int:
     """Delete Lambda event source mappings for project Lambdas."""
     logger.info("[5/11] Deleting Lambda event source mappings")
 
     deleted_count = 0
-    function_names = [lambda_kinesis_name, lambda_firehose_name, lambda_businfo_name]
+    function_names = [
+        lambda_kinesis_name,
+        lambda_firehose_name,
+        lambda_businfo_name,
+        lambda_parquet_name,
+    ]
 
     for function_name in function_names:
         try:
@@ -513,6 +549,7 @@ def delete_lambda_functions() -> int:
         lambda_kinesis_name,
         lambda_firehose_name,
         lambda_businfo_name,
+        lambda_parquet_name,
     ]:
         if delete_lambda_function(function_name):
             deleted_count += 1
@@ -619,6 +656,7 @@ def delete_iam_roles() -> int:
         translation_role_name,
         crawler_role_name,
         lambda_businfo_role_name,
+        lambda_parquet_role_name,
         lambda_firehose_role_name,
         lambda_kinesis_role_name,
         lambda_harness_role_name,
